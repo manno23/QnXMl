@@ -1,0 +1,44 @@
+# Diskless AArch64 IFS for `qemu-system-aarch64 -machine virt`.
+# Everything runs from RAM: no block driver, network or system partition.
+# mkifs resolves files through MKIFS_PATH, set by run.sh.
+
+[image=0x40080000]
+[virtual=aarch64le,raw] boot = {
+    startup-qemu-virt
+    PATH=/proc/boot LD_LIBRARY_PATH=/proc/boot procnto-smp-instr
+}
+
+[+script] startup-script = {
+    procmgr_symlink ../../proc/boot/ldqnx-64.so.2 /usr/lib/ldqnx-64.so.2
+    devc-serpl011 -e -F 0x9000000,33
+    waitfor /dev/ser1
+    reopen /dev/ser1
+    uname -a
+    ksh /proc/boot/guest.sh
+}
+
+[uid=0 gid=0 perms=0555]
+devc-serpl011=sbin/devc-serpl011
+waitfor=bin/on
+ksh=bin/ksh
+toybox=usr/bin/toybox
+[type=link] uname=toybox
+[type=link] sleep=toybox
+
+guest.sh=guest.sh
+producer=producer.exe
+consumer=consumer.exe
+
+ldqnx-64.so.2=usr/lib/ldqnx-64.so.2
+libc.so.6=lib/libc.so.6
+libm.so.3=lib/libm.so.3
+libgcc_s.so.1=lib/libgcc_s.so.1
+libsocket.so.4=lib/libsocket.so.4
+libslog2.so.1=lib/libslog2.so.1
+libsecpol.so.1=lib/libsecpol.so.1
+libregex.so.1=lib/libregex.so.1
+libqh.so.1=lib/libqh.so.1
+libjail.so.1=lib/libjail.so.1
+libfsnotify.so.1=lib/libfsnotify.so.1
+libcrypto.so.3=usr/lib/libcrypto.so.3
+libz.so.2=usr/lib/libz.so.2
