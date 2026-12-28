@@ -35,8 +35,10 @@ Known friction points to look for (fix and record in this file as found):
 
 - `sigaltstack` / `SA_SIGINFO` detection: Neutrino declares these in
   `<signal.h>` but configure's probe may need `-D_QNX_SOURCE`.
-- `mmap` MAP_STACK is absent on QNX — the runtime guards this, but verify
-  `HAS_STACK_OVERFLOW_DETECTION` came out unset.
+- `MAP_STACK` is defined by `<sys/mman.h>` in SDP 8.0 (under `__EXT_QNX`, on
+  by default with `qcc`), but configure cannot run its mmap probe when
+  cross-compiling and assumes "no". Verify `HAS_STACK_OVERFLOW_DETECTION`
+  came out unset.
 - `nanosecond stat` fields differ (`st_mtim` vs `st_mtimespec`).
 - linking: no `-lrt` (POSIX rt lives in libc), sockets need `-lsocket`.
 
@@ -175,7 +177,8 @@ a second input file).
   gets `-lsocket` (matches `lib/dune`'s `case %{system}` which already emitted
   `()` for non-linux).
 - No `-lrt` anywhere (rt lives in libc on Neutrino). `HAS_STACK_OVERFLOW_DETECTION`
-  unset (no MAP_STACK) — "checking whether mmap supports MAP_STACK... no assumed".
+  unset — "checking whether mmap supports MAP_STACK... no assumed" (a
+  cross-compile default, not a test result; the header does define it).
   `st_atim.tv_nsec` probe found yes, so no stat-nanosecond patch.
 - zstd on the target is too old (<1.4) → compressed compilation artefacts off
   (fine). `ocamldebug supported` (unix lib builds).

@@ -36,9 +36,10 @@ several configuration adjustments:
   fixed generation of OCaml runtime source files.
 - QNX `qcc` did not accept the GCC dependency-generation combination used
   by the OCaml build, so dependency generation was disabled.
-- QNX has no `MAP_STACK`, so OCaml's corresponding stack-overflow detection
-  facility remained disabled. QNX also provides POSIX real-time functions
-  in libc, so the build must not add `-lrt`.
+- QNX 8.0 defines `MAP_STACK`, but OCaml's configure cannot run its probe when
+  cross-compiling and assumes it is unsupported, so the corresponding
+  stack-overflow detection remained disabled. QNX also provides POSIX
+  real-time functions in libc, so the build must not add `-lrt`.
 - The final `crossopt` compiler-library step occasionally had to be invoked
   manually, and the completed build tree was not safely reusable for a
   second complete `crossopt` run.
