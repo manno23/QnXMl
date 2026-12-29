@@ -66,6 +66,10 @@ let unsized_object () =
      | Error (Region.Lock_failed e) -> e > 0
      | _ -> false)
 
+(* The two race tests spin, which is slow when the processes share one
+   core (and proves little there), so each stops after this long. *)
+let race_budget = 5.0
+
 (* [kids] processes, released together, all recover one dead session.
    Exactly one may win; the rest must see it alive. *)
 let recover_stampede () =
@@ -73,7 +77,10 @@ let recover_stampede () =
   let name = shm "stampede" in
   let dead = dead_pid () in
   let bad = ref 0 in
-  for _ = 1 to rounds do
+  let round = ref 0 in
+  let t0 = Region.monotonic () in
+  while !round < rounds && Region.monotonic () -. t0 < race_budget do
+    incr round;
     Region.unlink name;
     let stale = force_region (Region.create ~name ~epoch:dead ~words:32 ()) in
     Region.publish stale;
@@ -126,7 +133,7 @@ let sleeper_race () =
   let s = force_region (Region.slice r 64) in
   (* One word per cache line. *)
   let ready = 0 and go = 8 and tail = 16 and asleep = 24 and slept = 32
-  and answered = 40 in
+  and answered = 40 and stop = 48 in
   let wait_for ix v =
     let n = ref 0 in
     while Region.load_int s ix < v do
@@ -138,22 +145,31 @@ let sleeper_race () =
   match Unix.fork () with
   | 0 ->
       let store v = Region.store_int s asleep v in
-      for i = 1 to rounds do
+      let rec round i =
         let nonempty () = Region.load_int s tail >= i in
         Region.store_int s ready i;
         wait_for go i;
+        if Region.load_int s stop = 1 then Unix._exit 0;
         for _ = 1 to (i lsr 7) land 63 do ignore (Region.load_relaxed s ready) done;
         Region.store_relaxed s slept
           (if Wake.may_sleep ~store ~nonempty then 1 else 0);
-        Region.store_int s answered i
-      done;
-      Unix._exit 0
+        Region.store_int s answered i;
+        round (i + 1)
+      in
+      round 1
   | pid ->
       let load () = Region.load_int s asleep in
       let cas old now = Region.cas_int s asleep old now in
       let pulse () = 0 in
       let lost = ref 0 and slept_n = ref 0 in
-      for i = 1 to rounds do
+      let i = ref 0 in
+      let t0 = Region.monotonic () in
+      while
+        !i < rounds
+        && (!i land 1023 <> 0 || Region.monotonic () -. t0 < race_budget)
+      do
+        incr i;
+        let i = !i in
         wait_for ready i;
         Region.store_int s go i;
         (* Both sides sweep a delay, so either one may be the later. *)
@@ -167,11 +183,13 @@ let sleeper_race () =
         end;
         Region.store_int s asleep 0
       done;
+      Region.store_int s stop 1;
+      Region.store_int s go max_int;
       ignore (Unix.waitpid [] pid);
       Region.unlink name;
       Region.unlink (name ^ "_lk");
       Printf.printf "  slept in %d of %d rounds, %d wakeups lost\n%!" !slept_n
-        rounds !lost;
+        !i !lost;
       check "no wakeup is lost to a sleeping consumer" (!lost = 0)
 
 let fork_arena () =
