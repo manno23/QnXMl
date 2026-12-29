@@ -49,7 +49,12 @@ let rec merge_from t other n i =
     merge_from t other n (i + 1)
   end
 
-let merge t other = merge_from t other t.n 0
+(* The word loads are unchecked, so a short vector would be read past its
+   end. Checked once here, not per component. *)
+let merge t other =
+  if Region.dim_words other < t.n then
+    invalid_arg "Vclock.merge: vector shorter than the peer count";
+  merge_from t other t.n 0
 
 let rec compare_from t other n i le ge =
   if i = n then
@@ -65,7 +70,10 @@ let rec compare_from t other n i le ge =
     let ge = if a < b then 0 else ge in
     compare_from t other n (i + 1) le ge
 
-let compare t other = compare_from t other t.n 0 1 1
+let compare t other =
+  if Region.dim_words other < t.n then
+    invalid_arg "Vclock.compare: vector shorter than the peer count";
+  compare_from t other t.n 0 1 1
 
 let pack t dst =
   let n = t.n in

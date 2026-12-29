@@ -10,16 +10,24 @@ type attempt =
   | Pulsed
   | Again of int
 
-(* Consumer protocol, release/acquire on the shared [asleep] word:
-     store_rel asleep 1
-     if ring nonempty then store asleep 0 else MsgReceive; store asleep 0
-   Producer, after the push that release-stores the ring tail:
-     [arm] CAS-es asleep from 1 to 0 and pulses once.
-   A consumer that observed empty did so after publishing asleep=1, so a
-   producer that already pushed either sees the flag and pulses, or its
-   tail store is visible to the consumer's recheck. EAGAIN puts the flag
-   back so the debt is not dropped. *)
+(* Two words, each side stores one and then loads the other:
+     consumer: asleep := 1;  fence;  read ring tail
+     producer: ring tail := n;  fence;  read asleep
+   Release/acquire does not order a store before a later load of another
+   word, so without both fences each side can read the old value: the
+   consumer sleeps, the producer does not pulse, and the wakeup is lost.
+   With them at least one side sees the other's store. *)
+let may_sleep ~store ~nonempty =
+  store 1;
+  Region.fence ();
+  if nonempty () then begin
+    store 0;
+    false
+  end else true
+
+(* EAGAIN puts the flag back so the debt is not dropped. *)
 let arm ~load ~cas ~pulse =
+  Region.fence ();
   if load () <> 1 then Awake
   else if not (cas 1 0) then Awake
   else

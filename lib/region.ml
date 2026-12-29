@@ -19,6 +19,7 @@ type error =
   | Stat
   | Truncate
   | Range
+  | Lock_failed of int
 
 let descr_words = 8
 let layout_version = 1
@@ -49,6 +50,7 @@ let error_to_string = function
   | Stat -> "stat"
   | Truncate -> "truncate"
   | Range -> "range"
+  | Lock_failed errno -> Printf.sprintf "lock_failed (errno %d)" errno
 
 external map_raw : string -> int -> bool -> nativeint -> int * words = "qr_map"
 external reclaim_raw : string -> int -> nativeint -> int * words = "qr_reclaim"
@@ -61,6 +63,7 @@ external pid_alive : int -> bool = "qr_pid_alive" [@@noalloc]
 external session_lock : string -> int = "qr_session_lock"
 external session_unlock : int -> unit = "qr_session_unlock"
 
+external fence : unit -> unit = "qr_fence" [@@noalloc]
 external load_int : words -> int -> int = "qr_load_int" [@@noalloc]
 external load_relaxed : words -> int -> int = "qr_load_int_relaxed" [@@noalloc]
 external store_int : words -> int -> int -> unit = "qr_store_int" [@@noalloc]
@@ -116,6 +119,7 @@ let error_of_code = function
   | 9 -> Some Range
   | 10 -> Some Not_found
   | 11 -> Some Fixed_unsupported
+  | 12 -> Some Uninitialized
   | _ -> Some Map_failed
 
 let map name words create addr =
@@ -157,7 +161,7 @@ let create ?(name = "") ?(addr = 0n) ?(epoch = self_pid ()) ?(generation = 1)
   if name = "" then create_unlocked ~name ~addr ~epoch ~generation ~words ()
   else
     let fd = session_lock name in
-    if fd < 0 then Error Map_failed
+    if fd < 0 then Error (Lock_failed (-fd))
     else
       let result = create_unlocked ~name ~addr ~epoch ~generation ~words () in
       session_unlock fd;
@@ -198,11 +202,11 @@ let recover ?(addr = 0n) ~name ~epoch ~words () =
   if name = "" then Error Range
   else
     let fd = session_lock name in
-    if fd < 0 then Error Map_failed
+    if fd < 0 then Error (Lock_failed (-fd))
     else
       (* Re-read under the lock. A creator that is still alive — even one
          that has not published yet — owns the name. Only a dead epoch or
-         an unfinished (magic 0) object is replaced, and the unlink happens
+         an unfinished object (size 0 or magic 0) is replaced, and the unlink happens
          before the lock is dropped. *)
       let result =
         match attach ~name ~addr ~words () with

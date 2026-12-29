@@ -29,7 +29,13 @@ val attach : Arena.t -> Region.words -> (t, error) result
 val set : t -> int64 -> int64 -> int
 (** New version id, or [-1] if the arena cannot supply the path. A failed
     insert frees every node it allocated, so the live version and the
-    in-use count are unchanged. *)
+    in-use count are unchanged.
+
+    The new path is allocated {e before} the oldest version retires, so
+    [capacity] needs headroom: every node reachable from the retained
+    versions, plus one full copied path. Without it [set] returns [-1]
+    and keeps doing so, because only a successful [set] retires a version.
+    The smallest case: one key with [retention = r] needs [r + 1] nodes. *)
 
 val find_eq : ?version:int -> t -> int64 -> int64 -> bool
 val mem : ?version:int -> t -> int64 -> bool

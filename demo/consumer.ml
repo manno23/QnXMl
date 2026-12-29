@@ -87,8 +87,13 @@ let () =
     in
 
     if not (Region.have_qnx_ipc ()) then begin
+      (* Tells the producer whom to watch; nothing waits for it here. *)
+      Region.store_int hdr Layout.consumer_pid (Unix.getpid ());
+      let try_pop () = Ring.pop ring out in
+      let alive () = Region.creator_alive r in
       while !running do
-        if Ring.pop ring out then handle () else Unix.sleepf 1e-4
+        Layout.await ~who:"consumer" ~peer:"producer" ~alive try_pop;
+        handle ()
       done;
       finish ()
     end else
@@ -121,12 +126,12 @@ let () =
                it is still empty. The producer arms after its push, so it
                cannot miss the transition where we drain the last item and
                sleep. *)
+            let store v = Region.store_int hdr Layout.consumer_asleep v in
+            let nonempty () = Ring.occupancy ring > 0 in
             let rec park () =
               if not !running then ()
               else begin
-                Region.store_int hdr Layout.consumer_asleep 1;
-                if Ring.occupancy ring > 0 then begin
-                  Region.store_relaxed hdr Layout.consumer_asleep 0;
+                if not (Wake.may_sleep ~store ~nonempty) then begin
                   drain ();
                   park ()
                 end else begin

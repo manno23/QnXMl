@@ -12,7 +12,10 @@
     A zeroed or foreign object fails [Region.attach] instead of being
     treated as a live session. *)
 
-let shm_name = "/qnxml_demo"
+(* Both overridable so the tests can run on a private name and do not have
+   to sit out the full timeout. *)
+let shm_name =
+  Option.value (Sys.getenv_opt "QNXML_DEMO_SHM") ~default:"/qnxml_demo"
 
 let slots = 64
 let width = 4
@@ -24,7 +27,7 @@ let consumer_pid = 2
 let consumer_chid = 3
 (* 1 while the consumer may be blocked in MsgReceive. Release-stored by the
    consumer before it rechecks the ring; the producer CAS-es it back to 0
-   and pulses. See [Wake.arm]. *)
+   and pulses. See [Wake.may_sleep] and [Wake.arm]. *)
 let consumer_asleep = 4
 
 let total_words =
@@ -42,11 +45,34 @@ let producer_cpu = 0
 let consumer_cpu = 1
 
 let sentinel = -1
-let handshake_timeout = 10.0
+let handshake_timeout =
+  match Option.bind (Sys.getenv_opt "QNXML_DEMO_TIMEOUT") float_of_string_opt with
+  | Some s when s > 0.0 -> s
+  | _ -> 10.0
 
 let die msg =
   prerr_endline msg;
   exit 1
+
+(* Poll [step] until it returns true. A peer that died is reported at once;
+   one that is alive but stuck (or a zombie, or a reused pid) is reported
+   after [handshake_timeout] without a success. Liveness is sampled before
+   the retry, so work the peer finished just before exiting still counts. *)
+let await ~who ~peer ~alive step =
+  if not (step ()) then begin
+    let deadline = Region.monotonic () +. handshake_timeout in
+    let rec go () =
+      Unix.sleepf 1e-4;
+      let gone = not (alive ()) in
+      if step () then ()
+      else if gone then
+        die (Printf.sprintf "%s: %s exited before the stream ended" who peer)
+      else if Region.monotonic () >= deadline then
+        die (Printf.sprintf "%s: deadline, no progress from the %s" who peer)
+      else go ()
+    in
+    go ()
+  end
 
 let must_slice r n =
   match Region.slice r n with

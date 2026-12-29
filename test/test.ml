@@ -37,6 +37,143 @@ let dead_pid () =
       check "reaped helper child" (st = Unix.WEXITED 0);
       pid
 
+let shm_bytes name n =
+  let oc = open_out_bin ("/dev/shm" ^ name) in
+  output_string oc (String.make n '\000');
+  close_out oc
+
+(* A creator that died between shm_open and ftruncate leaves size 0. *)
+let unsized_object () =
+  let name = shm "unsized" in
+  shm_bytes name 0;
+  check "size 0 reads as uninitialized"
+    (Region.attach ~name ~words:32 () = Error Region.Uninitialized);
+  let r =
+    force_region (Region.recover ~name ~epoch:(Unix.getpid ()) ~words:32 ())
+  in
+  check "size 0 is reclaimed at full size" (Region.dim r = 32);
+  Region.unlink name;
+  shm_bytes name 64;
+  check "a smaller object is still too small"
+    (Region.attach ~name ~words:32 () = Error Region.Too_small);
+  check "a smaller object is not reclaimed"
+    (Region.recover ~name ~epoch:(Unix.getpid ()) ~words:32 ()
+     = Error Region.Too_small);
+  Region.unlink name;
+  Region.unlink (name ^ "_lk");
+  check "a failed session lock reports its errno"
+    (match Region.create ~name:("/" ^ String.make 300 'n') ~words:32 () with
+     | Error (Region.Lock_failed e) -> e > 0
+     | _ -> false)
+
+(* [kids] processes, released together, all recover one dead session.
+   Exactly one may win; the rest must see it alive. *)
+let recover_stampede () =
+  let kids = 4 and rounds = 200 in
+  let name = shm "stampede" in
+  let dead = dead_pid () in
+  let bad = ref 0 in
+  for _ = 1 to rounds do
+    Region.unlink name;
+    let stale = force_region (Region.create ~name ~epoch:dead ~words:32 ()) in
+    Region.publish stale;
+    Region.unmap stale;
+    let ctl = shm "ctl" in
+    Region.unlink ctl;
+    let cr = force_region (Region.create ~name:ctl ~words:32 ()) in
+    let c = force_region (Region.slice cr 4) in
+    flush_all ();
+    let pids =
+      List.init kids (fun _ ->
+          match Unix.fork () with
+          | 0 ->
+              ignore (Region.fetch_add_int c 0 1);
+              while Region.load_int c 1 = 0 do () done;
+              let res =
+                Region.recover ~name ~epoch:(Unix.getpid ()) ~words:32 ()
+              in
+              (* Everyone stays alive until all have an answer. *)
+              ignore (Region.fetch_add_int c 2 1);
+              while Region.load_int c 2 < kids do Unix.sleepf 1e-4 done;
+              Unix._exit
+                (match res with Ok _ -> 10 | Error Region.Busy -> 0 | Error _ -> 1)
+          | pid -> pid)
+    in
+    while Region.load_int c 0 < kids do Unix.sleepf 1e-5 done;
+    Region.store_int c 1 1;
+    let codes =
+      List.map
+        (fun p ->
+          match Unix.waitpid [] p with _, Unix.WEXITED n -> n | _ -> 1)
+        pids
+    in
+    if List.fold_left ( + ) 0 codes <> 10 then incr bad;
+    Region.unmap cr;
+    Region.unlink ctl;
+    Region.unlink (ctl ^ "_lk")
+  done;
+  Region.unlink name;
+  Region.unlink (name ^ "_lk");
+  check "simultaneous recovers have exactly one winner" (!bad = 0)
+
+(* Two processes run the real [Wake] halves against each other, one item
+   per round. Lost wakeup = the consumer decided to sleep and the producer
+   decided nobody was asleep. *)
+let sleeper_race () =
+  let rounds = 300_000 in
+  let name = shm "sleeper" in
+  let r = force_region (Region.create ~name ~words:128 ()) in
+  let s = force_region (Region.slice r 64) in
+  (* One word per cache line. *)
+  let ready = 0 and go = 8 and tail = 16 and asleep = 24 and slept = 32
+  and answered = 40 in
+  let wait_for ix v =
+    let n = ref 0 in
+    while Region.load_int s ix < v do
+      incr n;
+      if !n > 20_000 then Unix.sleepf 1e-5
+    done
+  in
+  flush_all ();
+  match Unix.fork () with
+  | 0 ->
+      let store v = Region.store_int s asleep v in
+      for i = 1 to rounds do
+        let nonempty () = Region.load_int s tail >= i in
+        Region.store_int s ready i;
+        wait_for go i;
+        for _ = 1 to (i lsr 7) land 63 do ignore (Region.load_relaxed s ready) done;
+        Region.store_relaxed s slept
+          (if Wake.may_sleep ~store ~nonempty then 1 else 0);
+        Region.store_int s answered i
+      done;
+      Unix._exit 0
+  | pid ->
+      let load () = Region.load_int s asleep in
+      let cas old now = Region.cas_int s asleep old now in
+      let pulse () = 0 in
+      let lost = ref 0 and slept_n = ref 0 in
+      for i = 1 to rounds do
+        wait_for ready i;
+        Region.store_int s go i;
+        (* Both sides sweep a delay, so either one may be the later. *)
+        for _ = 1 to i land 127 do ignore (Region.load_relaxed s tail) done;
+        Region.store_int s tail i;
+        let woke = Wake.arm ~load ~cas ~pulse in
+        wait_for answered i;
+        if Region.load_relaxed s slept = 1 then begin
+          incr slept_n;
+          if woke <> Wake.Pulsed then incr lost
+        end;
+        Region.store_int s asleep 0
+      done;
+      ignore (Unix.waitpid [] pid);
+      Region.unlink name;
+      Region.unlink (name ^ "_lk");
+      Printf.printf "  slept in %d of %d rounds, %d wakeups lost\n%!" !slept_n
+        rounds !lost;
+      check "no wakeup is lost to a sleeping consumer" (!lost = 0)
+
 let fork_arena () =
   let name = shm "arena" in
   Region.unlink name;
@@ -171,6 +308,17 @@ let allocation_budget () =
         if not (Ring.pop ring out) then ring_failed := true
       done);
   check "ring budget ops succeeded" (not !ring_failed);
+
+  let flag = slice 1 in
+  let store v = Region.store_int flag 0 v in
+  let load () = Region.load_int flag 0 in
+  let cas old now = Region.cas_int flag 0 old now in
+  let pulse () = 0 and nonempty () = false in
+  budget oh "Wake may_sleep/arm" n (fun n ->
+      for _ = 1 to n do
+        ignore (Wake.may_sleep ~store ~nonempty);
+        ignore (Wake.arm ~load ~cas ~pulse)
+      done);
 
   let peers = 4 in
   let c0 =
@@ -368,6 +516,9 @@ let () =
       Region.unlink race;
       Region.unlink (race ^ "_lk"));
 
+  unsized_object ();
+  recover_stampede ();
+
   print_endline "ipc capability:";
   check "this host is not QNX" (not (Region.have_qnx_ipc ()));
   check "channel_create is unavailable"
@@ -408,6 +559,15 @@ let () =
      | _ -> false);
   check "restored sleeper can be pulsed"
     (Wake.arm ~load ~cas ~pulse:(fun () -> incr pulses; 0) = Wake.Pulsed && !word = 0);
+
+  word := 0;
+  check "may_sleep publishes the sleeper when empty"
+    (Wake.may_sleep ~store:(fun v -> word := v) ~nonempty:(fun () -> !word <> 1)
+     && !word = 1);
+  check "may_sleep withdraws when an item arrived"
+    ((not (Wake.may_sleep ~store:(fun v -> word := v) ~nonempty:(fun () -> true)))
+     && !word = 0);
+  sleeper_race ();
 
   let now = ref 0 in
   let ntry = ref 0 in
@@ -550,6 +710,31 @@ let () =
   check "overwrite still fits after the rollback"
     (Pmap.set tiny_map 10L 111L > 0 && Pmap.find_eq tiny_map 10L 111L);
 
+  let one retention capacity =
+    let arena =
+      force "one-key arena"
+        (Arena.create
+           (force_region
+              (Region.slice region
+                 (Arena.words_needed ~capacity ~node_words:Pmap.node_words)))
+           ~capacity ~node_words:Pmap.node_words)
+    in
+    let m =
+      force "one-key pmap"
+        (Pmap.create arena
+           (force_region
+              (Region.slice region (Pmap.words_needed ~retention ~capacity)))
+           ~retention)
+    in
+    let ok = ref 0 in
+    for i = 1 to 20 do
+      if Pmap.set m 1L (Int64.of_int i) > 0 then incr ok
+    done;
+    !ok
+  in
+  check "retention + 1 nodes keep one key going" (one 4 5 = 20);
+  check "without that headroom set stops at the window" (one 4 4 = 4);
+
   print_endline "vclock:";
   let peers = 4 in
   let c0 =
@@ -579,6 +764,15 @@ let () =
   let packed = force_region (Region.slice region peers) in
   check "pack writes the dense wire vector" (Vclock.pack c0 packed);
   check "packed component matches" (Region.load_relaxed packed 1 = Vclock.get c0 1);
+  let short = force_region (Region.slice region (peers - 1)) in
+  let raises f = try ignore (f ()); false with Invalid_argument _ -> true in
+  let before = List.init peers (Vclock.get c0) in
+  check "compare rejects a short vector"
+    (raises (fun () -> Vclock.compare c0 short));
+  check "merge rejects a short vector"
+    (raises (fun () -> Vclock.merge c0 short));
+  check "a rejected merge leaves the clock alone"
+    (List.init peers (Vclock.get c0) = before);
   check "attach rejects a zero peer count"
     (match
        Vclock.attach (force_region (Region.slice region (Vclock.words_needed ~peers)))
