@@ -2,7 +2,8 @@
     own 64-byte line so peers pinned to different cores do not false-share.
 
     The resident layout is padded. [compare] and [merge] take a dense
-    vector of [n] words — the wire format. [pack] writes the resident
+    vector of [n] words — the wire format — and raise [Invalid_argument]
+    if it is shorter, before touching the clock. [pack] writes the resident
     counters into that dense shape.
 
     [tick] is an atomic fetch-add on the local component. [merge] is a

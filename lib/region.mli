@@ -44,6 +44,7 @@ type error =
   | Stat
   | Truncate
   | Range
+  | Lock_failed of int  (** errno from taking the session lock *)
 
 val descr_words : int
 val layout_version : int
@@ -69,21 +70,26 @@ val create :
 val attach :
   name:string -> ?addr:nativeint -> words:int -> unit -> (t, error) result
 (** Map an existing object. Fails with [Too_small] when the object is
-    shorter than [words] (no SIGBUS), [Uninitialized] when the descriptor
-    magic is still zero, [Bad_magic] / [Bad_version] / [Size_mismatch]
+    shorter than [words] (no SIGBUS), [Uninitialized] when the object has
+    no size yet or the descriptor magic is still zero, [Bad_magic] / [Bad_version] / [Size_mismatch]
     when the descriptor does not match. *)
 
 val recover :
   ?addr:nativeint -> name:string -> epoch:int -> words:int -> unit ->
   (t, error) result
-(** Take over a named region whose creator pid is dead, or whose descriptor
-    was never written. The check and the replacement run under an exclusive
+(** Take over a named region whose creator pid is dead, or whose creator
+    died before it sized the object or wrote the descriptor. The check and the replacement run under an exclusive
     lock, so two producers cannot each unlink the other's fresh region.
     A creator that is still alive — published or not — yields [Error Busy].
     Foreign magic is not reclaimed. *)
 
 val unlink : string -> unit
 val unmap : t -> unit
+(** Release the mapping now. Every slice taken from [t], and every [Ring],
+    [Arena], [Pmap] or [Vclock] built on one, points into that mapping and
+    is dangling afterwards: using it is a segfault or a read of whatever
+    was mapped there next. Only [t] itself is made inert. *)
+
 val publish : t -> unit
 val is_ready : t -> bool
 val epoch : t -> int
@@ -95,6 +101,15 @@ val creator_alive : t -> bool
 val slice : t -> int -> (words, error) result
 (** Init-time bump allocator. [Error Exhausted] instead of an exception.
     Not a steady-state operation: the result block itself is heap. *)
+
+val pid_alive : int -> bool
+(** [kill(pid, 0)]. A zombie, or an unrelated process that reused the pid,
+    still counts as alive, so pair it with a deadline. *)
+
+val fence : unit -> unit
+(** Sequentially consistent fence. Needed between a [store_int] and a
+    [load_int] of a {e different} word when a peer does the mirror image:
+    release/acquire alone lets both sides read the old value. *)
 
 val load_int : words -> int -> int
 val store_int : words -> int -> int -> unit

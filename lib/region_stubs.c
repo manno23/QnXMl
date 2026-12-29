@@ -34,7 +34,12 @@
 #include <time.h>
 #include <signal.h>
 #include <pthread.h>
+/* flock: glibc declares it here, QNX documents it in <fcntl.h>. */
+#if defined(__has_include)
+#if __has_include(<sys/file.h>)
 #include <sys/file.h>
+#endif
+#endif
 
 #ifdef __QNXNTO__
 #include <sys/neutrino.h>
@@ -43,7 +48,7 @@
 #endif
 
 /* Error codes returned as the first field of qr_map / qr_reclaim.
-   Keep in sync with Region.decode in region.ml. */
+   Keep in sync with Region.error_of_code in region.ml. */
 enum {
     QR_OK = 0,
     QR_ERR_SHM_OPEN = 1,
@@ -56,7 +61,8 @@ enum {
     QR_ERR_INUSE = 8,
     QR_ERR_RANGE = 9,
     QR_ERR_NOT_FOUND = 10,
-    QR_ERR_FIXED = 11
+    QR_ERR_FIXED = 11,
+    QR_ERR_UNSIZED = 12
 };
 
 static int64_t qr_dummy_word;
@@ -187,6 +193,14 @@ CAMLprim value qr_map(value vname, value vwords, value vcreate, value vaddr)
             close(fd);
             CAMLreturn(map_error(QR_ERR_STAT));
         }
+        /* Size 0 is an object between shm_open and ftruncate: either a
+           creator is in there right now, or it died there. That is "not
+           initialized yet", not a layout mismatch, so attach can retry
+           and recover (which excludes a live creator) can reclaim it. */
+        if (st.st_size == 0) {
+            close(fd);
+            CAMLreturn(map_error(QR_ERR_UNSIZED));
+        }
         /* W1: never mmap past the object. A short region is an error. */
         if (st.st_size < (off_t)bytes) {
             close(fd);
@@ -252,28 +266,32 @@ CAMLprim value qr_base_addr(value vba)
    name (name + "_lk") that is never unlinked by reclaim, so two producers
    cannot both observe a dead session and then unlink each other's
    replacement. O_EXCL creates it once; everyone else opens the same inode
-   and blocks in flock. */
+   and blocks in flock. Returns the descriptor, or -errno: flock on a
+   shared-memory object is not something every OS supports, and the caller
+   has to be able to say so. */
 CAMLprim value qr_session_lock(value vname)
 {
     CAMLparam1(vname);
     char lockname[256];
-    int fd, rc;
-    if (caml_string_length(vname) == 0
-        || (size_t)caml_string_length(vname) + 4 >= sizeof lockname) {
-        CAMLreturn(Val_long(-1));
-    }
+    int fd, rc, e;
+    if (caml_string_length(vname) == 0) CAMLreturn(Val_long(-EINVAL));
+    if ((size_t)caml_string_length(vname) + 4 >= sizeof lockname)
+        CAMLreturn(Val_long(-ENAMETOOLONG));
     memcpy(lockname, String_val(vname), caml_string_length(vname));
     memcpy(lockname + caml_string_length(vname), "_lk", 4);
     fd = shm_open(lockname, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0 && errno == EEXIST)
         fd = shm_open(lockname, O_RDWR, 0600);
-    if (fd < 0) CAMLreturn(Val_long(-1));
+    if (fd < 0) CAMLreturn(Val_long(-errno));
     caml_release_runtime_system();
-    rc = flock(fd, LOCK_EX);
+    do {
+        rc = flock(fd, LOCK_EX);
+        e = errno;
+    } while (rc != 0 && e == EINTR);
     caml_acquire_runtime_system();
     if (rc != 0) {
         close(fd);
-        CAMLreturn(Val_long(-1));
+        CAMLreturn(Val_long(-e));
     }
     CAMLreturn(Val_long(fd));
 }
@@ -319,6 +337,16 @@ CAMLprim value qr_load_int_relaxed(value vba, value vidx)
     int64_t *a = (int64_t *)Caml_ba_data_val(vba);
     int64_t x = __atomic_load_n(&a[Long_val(vidx)], __ATOMIC_RELAXED);
     return Val_long((intnat)x);
+}
+
+/* Full fence. A release store followed by an acquire load of a different
+   word may still be reordered (store buffer); a sleeper flag needs the
+   store to be visible before the load runs. */
+CAMLprim value qr_fence(value vunit)
+{
+    (void)vunit;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return Val_unit;
 }
 
 CAMLprim value qr_store_int(value vba, value vidx, value vx)

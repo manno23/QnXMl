@@ -1,4 +1,13 @@
 (test
  (name test)
+ (modules test)
  (libraries qnxml unix threads)
  (flags :standard -thread))
+
+; Runs the real demo binaries as separate processes.
+(test
+ (name demo_test)
+ (modules demo_test)
+ (libraries unix)
+ (action
+  (run %{test} %{exe:../demo/producer.exe} %{exe:../demo/consumer.exe})))

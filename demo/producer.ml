@@ -75,11 +75,17 @@ let () =
   Region.store_relaxed msg 3 0;
   let checksum = ref 0 in
 
-  let push_host () =
-    while not (Ring.push ring msg) do Unix.sleepf 1e-4 done
+  (* 0 until a consumer attaches: not dead, just not here yet. *)
+  let consumer_alive () =
+    let pid = Region.load_int hdr Layout.consumer_pid in
+    pid = 0 || Region.pid_alive pid
   in
+  let await step =
+    Layout.await ~who:"producer" ~peer:"consumer" ~alive:consumer_alive step
+  in
+  let try_push () = Ring.push ring msg in
 
-  let push_qnx, finish =
+  let push, finish =
     match Region.channel_create () with
     | Error `unavailable ->
         Region.store_int hdr Layout.producer_pid (Unix.getpid ());
@@ -88,20 +94,8 @@ let () =
         (* Stay alive until the ring is empty. A stream that fits in the
            ring would otherwise exit before the consumer attaches, and the
            consumer would reject the now-dead creator. *)
-        let wait_drain () =
-          let deadline = Region.monotonic () +. Layout.handshake_timeout in
-          let rec go () =
-            if Ring.occupancy ring = 0 then ()
-            else if Region.monotonic () >= deadline then
-              Layout.die "producer: deadline waiting for the consumer to drain"
-            else begin
-              Unix.sleepf 0.001;
-              go ()
-            end
-          in
-          go ()
-        in
-        (push_host, wait_drain)
+        let drained () = Ring.occupancy ring = 0 in
+        ((fun () -> await try_push), fun () -> await drained)
     | Error (`os e) ->
         Layout.die (Printf.sprintf "producer: ChannelCreate failed (errno %d)" e)
     | Ok chid ->
@@ -118,36 +112,31 @@ let () =
               Layout.die "producer: handshake deadline connecting to consumer"
         in
         Printf.printf "producer: connected to consumer channel (coid %d)\n%!" coid;
+        (* Every closure on the send path is built once, here. *)
         let pulse () = Region.msg_send_pulse coid Layout.pulse_data_ready 0 in
-        let wake () =
-          Wake.arm
-            ~load:(fun () -> Region.load_int hdr Layout.consumer_asleep)
-            ~cas:(fun old now ->
-              Region.cas_int hdr Layout.consumer_asleep old now)
-            ~pulse
-        in
-        let rec kick () =
-          match wake () with
-          | Wake.Awake | Wake.Pulsed -> ()
-          | Wake.Again rc when rc = -Region.eagain ->
-              Unix.sleepf 1e-4;
-              kick ()
+        let load () = Region.load_int hdr Layout.consumer_asleep in
+        let cas old now = Region.cas_int hdr Layout.consumer_asleep old now in
+        let try_kick () =
+          match Wake.arm ~load ~cas ~pulse with
+          | Wake.Awake | Wake.Pulsed -> true
+          | Wake.Again rc when rc = -Region.eagain -> false
           | Wake.Again rc ->
               Layout.die (Printf.sprintf "producer: MsgSendPulse errno %d" (-rc))
         in
+        let kick () = await try_kick in
         (* Push, then arm. The occupancy bit is not the wakeup: the consumer
            can drain and sleep between a nonempty observation and the push.
-           [Wake.arm] runs after the push's release of tail. *)
+           [Wake.arm] runs after the push has stored the tail. *)
+        let try_push_or_kick () =
+          try_push ()
+          || begin
+               kick ();
+               false
+             end
+        in
         let push () =
-          let rec go () =
-            if Ring.push ring msg then kick ()
-            else begin
-              kick ();
-              Unix.sleepf 1e-4;
-              go ()
-            end
-          in
-          go ()
+          await try_push_or_kick;
+          kick ()
         in
         let finish () =
           kick ();
@@ -180,11 +169,11 @@ let () =
     Region.store_relaxed msg 0 seq;
     Region.store_relaxed msg 1 payload;
     checksum := !checksum + payload;
-    push_qnx ()
+    push ()
   done;
   Region.store_relaxed msg 0 Layout.sentinel;
   Region.store_relaxed msg 1 !checksum;
-  push_qnx ();
+  push ();
   finish ();
   let dt = Region.monotonic () -. t0 in
   Printf.printf "producer: %d msgs in %.3fs (%.0f msg/s), checksum %d\n%!"
